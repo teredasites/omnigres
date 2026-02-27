@@ -8,6 +8,7 @@
 #include <tcop/pquery.h>
 #include <utils/builtins.h>
 #include <utils/snapmgr.h>
+#include <utils/timestamp.h>
 #if PG_MAJORVERSION_NUM < 17
 #include <utils/typcache.h>
 #endif
@@ -67,6 +68,18 @@ static int64 backoff_jitter(int64 cap, int64 base, int32 attempt) {
  */
 static float8 to_secs(int64 secs) { return (float8)secs / 1000000.0; }
 
+/**
+ * Convert a PostgreSQL interval to microseconds for wall-clock
+ * comparison. Days are treated as 24 hours and months as 30 days,
+ * matching the standard PostgreSQL interval arithmetic.
+ */
+static int64 interval_to_microsecs(const Interval *iv) {
+  int64 usecs = iv->time;
+  usecs += (int64)iv->day * USECS_PER_DAY;
+  usecs += (int64)iv->month * INT64CONST(30) * USECS_PER_DAY;
+  return usecs;
+}
+
 typedef struct {
   char *stmt;
   uint32 status;
@@ -115,6 +128,18 @@ Datum retry(PG_FUNCTION_ARGS) {
   bool collect_backoff_values = false;
   if (!PG_ARGISNULL(3)) {
     collect_backoff_values = PG_GETARG_BOOL(3);
+  }
+
+  // Parse optional timeout (arg 6, interval, default NULL = no timeout)
+  bool has_timeout = false;
+  int64 timeout_usecs = 0;
+  if (!PG_ARGISNULL(6)) {
+    Interval *timeout_iv = PG_GETARG_INTERVAL_P(6);
+    timeout_usecs = interval_to_microsecs(timeout_iv);
+    if (timeout_usecs < 0) {
+      ereport(ERROR, errmsg("timeout must not be negative"));
+    }
+    has_timeout = (timeout_usecs > 0);
   }
 
   text *stmts = PG_GETARG_TEXT_PP(0);
@@ -201,6 +226,9 @@ Datum retry(PG_FUNCTION_ARGS) {
   bool retry = true;
   retry_attempts = 0;
 
+  // Record the wall-clock start time for timeout tracking
+  TimestampTz start_time = GetCurrentTimestamp();
+
   bool found;
   PreparedStatementEntry *entry = preparedstmthash_insert(stmthash, cstmts, &found);
   if (!found) {
@@ -230,7 +258,18 @@ Datum retry(PG_FUNCTION_ARGS) {
       if (sqlerrcode == ERRCODE_T_R_SERIALIZATION_FAILURE) {
         error_context_stack = previous_error_context;
         FlushErrorState();
-        if (++retry_attempts <= max_attempts) {
+
+        // Check whether the timeout has been exceeded
+        bool timed_out = false;
+        if (has_timeout) {
+          TimestampTz now = GetCurrentTimestamp();
+          int64 elapsed_usecs = now - start_time;
+          if (elapsed_usecs >= timeout_usecs) {
+            timed_out = true;
+          }
+        }
+
+        if (!timed_out && ++retry_attempts <= max_attempts) {
 
           int64 backoff_with_jitter_in_microsecs =
               backoff_jitter(cap_sleep_microsecs, base_sleep_microsecs, retry_attempts);
@@ -265,8 +304,13 @@ Datum retry(PG_FUNCTION_ARGS) {
           MemoryContextSwitchTo(current_mcxt);
           CurrentResourceOwner = oldowner;
           SPI_rollback();
-          ereport(ERROR, errcode(sqlerrcode),
-                  errmsg("maximum number of retries (%d) has been attempted", max_attempts));
+          if (timed_out) {
+            ereport(ERROR, errcode(sqlerrcode),
+                    errmsg("retry timeout has been reached"));
+          } else {
+            ereport(ERROR, errcode(sqlerrcode),
+                    errmsg("maximum number of retries (%d) has been attempted", max_attempts));
+          }
         }
       } else {
         retry_attempts = 0;
